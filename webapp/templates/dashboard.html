@@ -1,0 +1,323 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Protein Function Predictor{% endblock %}
+
+{% block head %}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.4/socket.io.min.js"></script>
+{% endblock %}
+
+{% block content %}
+<div class="dashboard">
+  <!-- Prediction Input -->
+  <div class="card">
+    <h2>&#x1F52C; Predict Protein Function</h2>
+    {% if not model_loaded %}
+      <div class="alert alert-error">Model not loaded. Predictions are unavailable.</div>
+    {% endif %}
+
+    <div class="form-group">
+      <label for="sequence-input">Amino Acid Sequence</label>
+      <textarea id="sequence-input" rows="5"
+        placeholder="Paste your protein sequence here...&#10;&#10;Example: MKTLLVAVTGFGRQIGKELVERFALRAHKEAGKIVFCNVNEPTQQGALAEELIQRCK"
+        spellcheck="false" {% if not model_loaded %}disabled{% endif %}></textarea>
+      <div class="input-meta">
+        <span id="char-count">0 residues</span>
+        <span>Accepts 10 – 10,000 amino acids</span>
+      </div>
+    </div>
+
+    <div class="controls-row">
+      <div class="form-group form-group-inline">
+        <label for="threshold">Threshold</label>
+        <input type="number" id="threshold" value="0.5" min="0.01" max="0.99" step="0.05" />
+      </div>
+      <div class="btn-group">
+        <button class="btn btn-secondary" id="btn-example">Try Example</button>
+        <button class="btn btn-secondary" id="btn-clear">Clear</button>
+        <button class="btn btn-primary" id="btn-predict" {% if not model_loaded %}disabled{% endif %}>
+          <span class="spinner hidden" id="spinner"></span>
+          Predict
+        </button>
+      </div>
+    </div>
+
+    <!-- Real-time status -->
+    <div id="status-box" class="status-box hidden"></div>
+
+    <!-- Validation error -->
+    <div id="error-box" class="alert alert-error hidden"></div>
+
+    <!-- Live result (top 5) -->
+    <div id="live-result" class="result-card hidden">
+      <h3>&#x2705; Prediction Result</h3>
+      <div class="result-meta">
+        <span id="result-length"></span>
+        <span id="result-count"></span>
+      </div>
+      <table class="results-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>GO Term</th>
+            <th>Function Name</th>
+            <th>Confidence</th>
+          </tr>
+        </thead>
+        <tbody id="result-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Experiment History -->
+  <div class="card">
+    <h2>&#x1F4CA; Your Experiments</h2>
+    <p class="card-subtitle">Your prediction history updates in real-time.</p>
+
+    <div id="experiments-container">
+      {% if experiments %}
+        <table class="experiments-table" id="experiments-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Sequence</th>
+              <th>Length</th>
+              <th>Status</th>
+              <th>Top 3 Predictions</th>
+              <th>Date</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="experiments-body">
+            {% for exp in experiments %}
+            <tr class="exp-row" data-id="{{ exp.id }}">
+              <td>{{ exp.id }}</td>
+              <td class="seq-cell" title="{{ exp.sequence[:80] }}">
+                {{ exp.sequence[:30] }}{% if exp.sequence|length > 30 %}...{% endif %}
+              </td>
+              <td>{{ exp.sequence_length }}</td>
+              <td>
+                <span class="status-badge status-{{ exp.status }}">{{ exp.status }}</span>
+              </td>
+              <td class="predictions-cell">
+                {% if exp.predictions %}
+                  {% for pred in exp.predictions[:3] %}
+                    <div class="mini-pred">
+                      <span class="pred-id">{{ pred.go_id }}</span>
+                      <span class="pred-prob">{{ "%.2f"|format(pred.probability) }}</span>
+                      {% if pred.go_name %}
+                        <span class="pred-name">{{ pred.go_name[:40] }}</span>
+                      {% endif %}
+                    </div>
+                  {% endfor %}
+                {% elif exp.status == "failed" %}
+                  <span class="text-error">{{ exp.error_message[:60] if exp.error_message else "Error" }}</span>
+                {% else %}
+                  <span class="text-muted">—</span>
+                {% endif %}
+              </td>
+              <td class="date-cell">{{ exp.created_at.strftime("%b %d, %H:%M") }}</td>
+              <td>
+                {% if exp.status == "completed" %}
+                  <a class="btn-download" href="/api/experiments/{{ exp.id }}/download" title="Download CSV">&#x2B07;</a>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <div class="empty-state" id="empty-state">
+          <p>No experiments yet. Enter a protein sequence above to get started!</p>
+        </div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+  const socket = io();
+  const seqInput = document.getElementById("sequence-input");
+  const thresholdInput = document.getElementById("threshold");
+  const btnPredict = document.getElementById("btn-predict");
+  const btnExample = document.getElementById("btn-example");
+  const btnClear = document.getElementById("btn-clear");
+  const charCount = document.getElementById("char-count");
+  const spinner = document.getElementById("spinner");
+  const statusBox = document.getElementById("status-box");
+  const errorBox = document.getElementById("error-box");
+  const liveResult = document.getElementById("live-result");
+  const resultBody = document.getElementById("result-body");
+  const resultLength = document.getElementById("result-length");
+  const resultCount = document.getElementById("result-count");
+
+  const EXAMPLE_SEQ =
+    "MKTLLVAVTGFGRQIGKELVERFALRAHKEAGKIVFCNVNEPTQQGALAEELIQRCKEVGVTRSIVHAARYDIDAAMIQFAEKFGIDINLVECAGNVLLLAGKNNFSDFNVKDADALTQRFVELLDHFRYIRGQIFLAELARPEFKNPNQYKNLDSFIFENTFAGAFGQEDVARKQKAYGKIIDVVLEKMPYAQDPMQCVMEQYMQYP";
+
+  // Character counter
+  seqInput.addEventListener("input", function () {
+    const cleaned = this.value.replace(/[^A-Za-z]/g, "");
+    charCount.textContent = cleaned.length + " residues";
+  });
+
+  // Example button
+  btnExample.addEventListener("click", function () {
+    seqInput.value = EXAMPLE_SEQ;
+    seqInput.dispatchEvent(new Event("input"));
+  });
+
+  // Clear button
+  btnClear.addEventListener("click", function () {
+    seqInput.value = "";
+    seqInput.dispatchEvent(new Event("input"));
+    hideError();
+    liveResult.classList.add("hidden");
+    statusBox.classList.add("hidden");
+  });
+
+  // Predict button
+  btnPredict.addEventListener("click", function () {
+    const seq = seqInput.value.trim();
+    if (!seq) {
+      showError("Please enter a protein sequence.");
+      return;
+    }
+    hideError();
+    liveResult.classList.add("hidden");
+    btnPredict.disabled = true;
+    spinner.classList.remove("hidden");
+    showStatus("Submitting prediction...", "info");
+
+    socket.emit("run_prediction", {
+      sequence: seq,
+      threshold: parseFloat(thresholdInput.value) || 0.5,
+    });
+  });
+
+  // Socket events
+  socket.on("prediction_status", function (data) {
+    showStatus(data.message, "info");
+  });
+
+  socket.on("prediction_warning", function (data) {
+    showStatus("Warning: " + data.warning, "warning");
+  });
+
+  socket.on("prediction_complete", function (data) {
+    btnPredict.disabled = false;
+    spinner.classList.add("hidden");
+    showStatus("Prediction complete!", "success");
+    setTimeout(() => statusBox.classList.add("hidden"), 3000);
+
+    // Show live result
+    resultLength.textContent = "Length: " + data.sequence_length + " aa";
+    resultCount.textContent = "Functions found: " + data.num_predicted;
+    resultBody.innerHTML = "";
+
+    data.top_predictions.forEach(function (pred) {
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        "<td>" + pred.rank + "</td>" +
+        '<td><span class="go-term">' + escapeHtml(pred.go_id) + "</span></td>" +
+        "<td>" + escapeHtml(pred.go_name || "—") + "</td>" +
+        '<td><div class="prob-bar-container">' +
+        '<div class="prob-bar" style="width:' + (pred.probability * 100) + '%"></div>' +
+        '<span class="prob-text">' + pred.probability.toFixed(4) + "</span></div></td>";
+      resultBody.appendChild(tr);
+    });
+
+    liveResult.classList.remove("hidden");
+
+    // Add to experiments table
+    addExperimentRow(data.experiment);
+  });
+
+  socket.on("prediction_error", function (data) {
+    btnPredict.disabled = false;
+    spinner.classList.add("hidden");
+    statusBox.classList.add("hidden");
+    showError(data.error);
+  });
+
+  function showStatus(msg, type) {
+    statusBox.textContent = msg;
+    statusBox.className = "status-box status-" + type;
+    statusBox.classList.remove("hidden");
+  }
+
+  function showError(msg) {
+    errorBox.textContent = msg;
+    errorBox.classList.remove("hidden");
+  }
+
+  function hideError() {
+    errorBox.classList.add("hidden");
+  }
+
+  function escapeHtml(text) {
+    const div = document.createElement("div");
+    div.textContent = text;
+    return div.innerHTML;
+  }
+
+  function addExperimentRow(exp) {
+    // Remove empty state if present
+    const emptyState = document.getElementById("empty-state");
+    if (emptyState) emptyState.remove();
+
+    // Ensure table exists
+    let table = document.getElementById("experiments-table");
+    let tbody = document.getElementById("experiments-body");
+
+    if (!table) {
+      const container = document.getElementById("experiments-container");
+      container.innerHTML =
+        '<table class="experiments-table" id="experiments-table">' +
+        "<thead><tr>" +
+        "<th>#</th><th>Sequence</th><th>Length</th><th>Status</th>" +
+        "<th>Top 3 Predictions</th><th>Date</th><th></th>" +
+        "</tr></thead>" +
+        '<tbody id="experiments-body"></tbody></table>';
+      tbody = document.getElementById("experiments-body");
+    }
+
+    const tr = document.createElement("tr");
+    tr.className = "exp-row new-row";
+    tr.dataset.id = exp.id;
+
+    let predsHtml = "";
+    if (exp.top_predictions && exp.top_predictions.length > 0) {
+      exp.top_predictions.forEach(function (p) {
+        predsHtml +=
+          '<div class="mini-pred">' +
+          '<span class="pred-id">' + escapeHtml(p.go_id) + "</span>" +
+          '<span class="pred-prob">' + p.probability.toFixed(2) + "</span>" +
+          (p.go_name ? '<span class="pred-name">' + escapeHtml(p.go_name.substring(0, 40)) + "</span>" : "") +
+          "</div>";
+      });
+    }
+
+    var dlHtml = "";
+    if (exp.status === "completed") {
+      dlHtml = '<a class="btn-download" href="/api/experiments/' + exp.id + '/download" title="Download CSV">&#x2B07;</a>';
+    }
+
+    tr.innerHTML =
+      "<td>" + exp.id + "</td>" +
+      '<td class="seq-cell" title="' + escapeHtml(exp.sequence) + '">' +
+      escapeHtml(exp.sequence) + "</td>" +
+      "<td>" + exp.sequence_length + "</td>" +
+      '<td><span class="status-badge status-' + exp.status + '">' + exp.status + "</span></td>" +
+      '<td class="predictions-cell">' + predsHtml + "</td>" +
+      '<td class="date-cell">' + exp.created_at + "</td>" +
+      '<td>' + dlHtml + '</td>';
+
+    tbody.insertBefore(tr, tbody.firstChild);
+
+    // Highlight animation
+    setTimeout(() => tr.classList.remove("new-row"), 50);
+  }
+});
+</script>
+{% endblock %}

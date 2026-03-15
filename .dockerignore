@@ -1,0 +1,43 @@
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.gitignore
+.vscode/
+.idea/
+
+# Training artefacts not needed at runtime
+logs/
+notebooks/
+results/
+*.ipynb
+
+# Raw data (only go.obo needed, copied explicitly)
+data/raw/*.dat.gz
+data/processed/default/train.json
+data/processed/default/val.json
+data/processed/default/test.json
+data/processed/default/config.json
+
+# Large embedding files (not needed for inference)
+data/processed/*/embeddings/
+data/processed/production/train.json
+data/processed/production/val.json
+data/processed/production/test.json
+data/processed/production/config.json
+
+# Demo model checkpoints (keep production + best demo only)
+models/demo/checkpoint_epoch2_*
+models/demo/checkpoint_epoch3_*
+models/demo/checkpoint_epoch1_fmax0.4496.pt
+models/demo/training_history.json
+models/demo/test_metrics.json
+models/notebook_demo/
+
+# Docs
+README.md
+*.md
+
+# OS
+Thumbs.db
+.DS_Store
